@@ -172,6 +172,14 @@ static void lv_draw_img_ppa_argb_core(lv_draw_task_t * t, const lv_draw_image_ds
     int32_t dst_off_y = clip.y1 - layer->buf_area.y1;
     if(fg_off_x < 0 || fg_off_y < 0) return;
 
+    /* greenwood: cache maintenance, as the scaled path does. Without it the PPA read
+     * destination pixels the CPU had drawn but not written back (the background under a
+     * redrawn label), and the CPU later wrote stale cache lines over the PPA's output:
+     * garbage in partially redrawn areas behind the clock text (seen on device). */
+    lv_area_t dst_rel = clip;
+    lv_area_move(&dst_rel, -layer->buf_area.x1, -layer->buf_area.y1);
+    lv_draw_buf_flush_cache(dest, &dst_rel);
+
     ppa_blend_oper_config_t bl = {
         .in_bg = {
             .buffer         = dest->data,
@@ -226,6 +234,7 @@ static void lv_draw_img_ppa_argb_core(lv_draw_task_t * t, const lv_draw_image_ds
 
     esp_err_t ret = ppa_do_blend(u->blend_client, &bl);
     if(ret != ESP_OK) LV_LOG_WARN("PPA argb blend failed: %d", ret);
+    lv_draw_buf_invalidate_cache(dest, &dst_rel);   /* drop stale lines over the PPA output */
 }
 
 /* Two-pass hardware composite of a scaled image/layer:
@@ -332,7 +341,9 @@ static void lv_draw_img_ppa_scaled_core(lv_draw_task_t * t, const lv_draw_image_
     int32_t dst_off_x = clip.x1 - layer->buf_area.x1;
     int32_t dst_off_y = clip.y1 - layer->buf_area.y1;
 
-    lv_draw_buf_flush_cache(dest, &clip);   /* bg pixels -> writeback for PPA DMA read */
+    lv_area_t clip_rel = clip;              /* greenwood: the handler takes buffer-relative coords */
+    lv_area_move(&clip_rel, -layer->buf_area.x1, -layer->buf_area.y1);
+    lv_draw_buf_flush_cache(dest, &clip_rel);   /* bg pixels -> writeback for PPA DMA read */
 
     ppa_blend_oper_config_t bl = {
         .in_bg = {
