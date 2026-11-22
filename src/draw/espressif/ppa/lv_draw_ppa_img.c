@@ -370,6 +370,14 @@ static void lv_draw_img_ppa_scaled_core(lv_draw_task_t * t, const lv_draw_image_
         .mode      = PPA_TRANS_MODE_BLOCKING,
         .user_data = u,
     };
+
+    /* Global opacity (a fading scaled image, e.g. the clock-morph crossfade): scale the
+     * per-pixel alpha. NO_CHANGE ignored it, so a fading scaled image drew fully opaque
+     * until it vanished. */
+    if(draw_dsc->opa < (lv_opa_t)LV_OPA_COVER) {
+        bl.fg_alpha_update_mode = PPA_ALPHA_SCALE;
+        bl.fg_alpha_scale_ratio = (float)draw_dsc->opa / 255.0f;
+    }
     ret = ppa_do_blend(u->blend_client, &bl);
     if(ret != ESP_OK) {
         LV_LOG_WARN("PPA scaled blend failed: %d", ret);

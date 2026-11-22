@@ -88,6 +88,17 @@ void lv_draw_ppa_deinit(void)
 /**********************
 *   STATIC FUNCTIONS
 **********************/
+/* greenwood: true when the SRM scaler reproduces an LVGL scale (1/256 units) exactly. Its
+ * fractional part has 1/16 resolution for ARGB/RGB output (IDF ppa_srm.c,
+ * PPA_LL_SRM_SCALING_FRAG_MAX), so only multiples of 16 are exact. Any other scale came out
+ * smaller than scaled_w x scaled_h: the blend read stale scratch in the unwritten right/bottom
+ * margin (a garbled band along the clock-morph snapshot's edges, seen on device), and a zoom
+ * could take only ~8 sizes between 1.0x and 0.5x. Inexact scales stay on the SW unit. */
+static inline bool ppa_scale_exact(int32_t scale_x, int32_t scale_y)
+{
+    return (scale_x % 16) == 0 && (scale_y % 16) == 0;
+}
+
 static int32_t ppa_evaluate(lv_draw_unit_t * u, lv_draw_task_t * t)
 {
     LV_UNUSED(u);
@@ -125,7 +136,6 @@ static int32_t ppa_evaluate(lv_draw_unit_t * u, lv_draw_task_t * t)
                      && dsc->tile == 0
                      && dsc->blend_mode == LV_BLEND_MODE_NORMAL
                      && dsc->recolor_opa <= LV_OPA_MIN
-                     && dsc->opa <= (lv_opa_t)LV_OPA_MAX
                      && dsc->skew_y == 0
                      && dsc->skew_x == 0
                      && dsc->scale_x > 0
@@ -144,10 +154,22 @@ static int32_t ppa_evaluate(lv_draw_unit_t * u, lv_draw_task_t * t)
                     return 0;
                 }
 
+                /* greenwood: ARGB/XRGB images at any opacity (both ARGB paths honour global
+                 * opa); RGB565/888 images stay on the SW unit. Upstream required
+                 * opa <= LV_OPA_MAX for every image, so opaque images (the clock-morph
+                 * snapshot, ~140 ms/frame) never reached the PPA, and translucent RGB565 ones
+                 * took a copy path that ignores opa. That copy path also corrupts narrow
+                 * areas when given opaque images (vertical streaks over the clock background
+                 * under snowfall, seen on device), so it is not used. */
+                bool argb_src = dsc->header.cf == LV_COLOR_FORMAT_ARGB8888
+                                || dsc->header.cf == LV_COLOR_FORMAT_XRGB8888;
+                if(!argb_src) return 0;
+
                 // Scaled images (the clock-morph snapshot) only via the SRM path,
                 // and only for ARGB/XRGB that fits the scratch buffer. RGB565/888
                 // stay unscaled (copy/blend). Routed by lv_draw_ppa_img.
                 bool img_scaled = (dsc->scale_x != 256) || (dsc->scale_y != 256);
+                if(img_scaled && !ppa_scale_exact(dsc->scale_x, dsc->scale_y)) return 0;
                 if(img_scaled) {
                     if(!(dsc->header.cf == LV_COLOR_FORMAT_ARGB8888
                          || dsc->header.cf == LV_COLOR_FORMAT_XRGB8888)) {
@@ -172,7 +194,7 @@ static int32_t ppa_evaluate(lv_draw_unit_t * u, lv_draw_task_t * t)
                 lv_draw_image_dsc_t * dsc = t->draw_dsc;
                 lv_layer_t * src_layer = (lv_layer_t *)dsc->src;
                 bool scaled = (dsc->scale_x != LV_SCALE_NONE) || (dsc->scale_y != LV_SCALE_NONE);
-                if(!scaled) return 0;
+                if(!scaled || !ppa_scale_exact(dsc->scale_x, dsc->scale_y)) return 0;
                 if(src_layer == NULL || src_layer->draw_buf == NULL) return 0;
 
                 lv_color_format_t scf = src_layer->draw_buf->header.cf;
