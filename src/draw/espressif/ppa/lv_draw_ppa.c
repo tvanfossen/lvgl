@@ -286,7 +286,9 @@ static void ppa_execute_drawing(lv_draw_ppa_unit_t * u)
 
     switch(t->type) {
         case LV_DRAW_TASK_TYPE_FILL:
-            lv_draw_ppa_fill(t, (lv_draw_fill_dsc_t *)t->draw_dsc, &area);
+            /* greenwood: the full placement (lv_draw_ppa_fill clips): a rounded fill's corners
+             * belong to its real edges, not to the edges of the region being redrawn. */
+            lv_draw_ppa_fill(t, (lv_draw_fill_dsc_t *)t->draw_dsc, &t->area);
             lv_draw_buf_invalidate_cache(buf, &buf_rel);
             break;
         case LV_DRAW_TASK_TYPE_IMAGE:
