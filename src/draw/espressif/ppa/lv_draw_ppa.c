@@ -116,8 +116,13 @@ static int32_t ppa_evaluate(lv_draw_unit_t * u, lv_draw_task_t * t)
     switch(t->type) {
         case LV_DRAW_TASK_TYPE_FILL: {
                 const lv_draw_fill_dsc_t * dsc = (lv_draw_fill_dsc_t *)t->draw_dsc;
-                if((dsc->radius != 0 || dsc->grad.dir != LV_GRAD_DIR_NONE)) return 0;
-                if(dsc->opa <= (lv_opa_t)LV_OPA_MAX) return 0;
+                if(dsc->grad.dir != LV_GRAD_DIR_NONE) return 0;
+                if(dsc->opa <= (lv_opa_t)LV_OPA_MIN) return 0;
+                /* greenwood: rounded and translucent fills too (lv_draw_ppa_fill does the corner rows
+                 * in software), as long as most of the fill is the straight middle. */
+                int32_t fh = lv_area_get_height(&t->area);
+                int32_t fr = LV_MIN(dsc->radius, LV_MIN(lv_area_get_width(&t->area), fh) / 2);
+                if(fh <= 4 * fr) return 0;
 
                 if(t->preference_score > DRAW_UNIT_PPA_PREF_SCORE) {
                     t->preference_score = DRAW_UNIT_PPA_PREF_SCORE;
@@ -285,7 +290,10 @@ static void ppa_execute_drawing(lv_draw_ppa_unit_t * u)
             lv_draw_buf_invalidate_cache(buf, &buf_rel);
             break;
         case LV_DRAW_TASK_TYPE_IMAGE:
-            lv_draw_ppa_img(t, (lv_draw_image_dsc_t *)t->draw_dsc, &area);
+            /* greenwood: the full (unclipped) placement, as lv_draw_sw_image gets; normal_helper
+             * clips against t->clip_area. The clipped area made a scaled image that overhangs
+             * the screen edge scale its clipped width: the clock morph lost its right side. */
+            lv_draw_ppa_img(t, (lv_draw_image_dsc_t *)t->draw_dsc, &t->area);
             lv_draw_buf_invalidate_cache(buf, &buf_rel);
             break;
         case LV_DRAW_TASK_TYPE_LAYER:
