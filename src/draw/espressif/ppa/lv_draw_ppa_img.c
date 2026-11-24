@@ -237,11 +237,29 @@ static void lv_draw_img_ppa_argb_core(lv_draw_task_t * t, const lv_draw_image_ds
     lv_draw_buf_invalidate_cache(dest, &dst_rel);   /* drop stale lines over the PPA output */
 }
 
+/* greenwood: the source columns/rows [*s0, *s1] that cover scaled-output range [o0, o1]
+ * (pixels of the whole scaled image), with a 1 px filter margin, the start aligned to 16:
+ * the PPA scales in 1/16 steps, so s0 * scale is a whole output pixel and the block's
+ * output lands on exactly the pixels the whole-image scale produces. Returns s0 * scale. */
+static int32_t ppa_src_span(int32_t o0, int32_t o1, int32_t scale, int32_t src_len,
+                            int32_t * s0, int32_t * s1)
+{
+    int32_t a = (int32_t)(((int64_t)o0 * LV_SCALE_NONE) / scale) - 1;
+    int32_t b = (int32_t)((((int64_t)(o1 + 1) * LV_SCALE_NONE) + scale - 1) / scale) + 1;
+    a = LV_MAX(0, a) & ~15;
+    *s0 = a;
+    *s1 = LV_MIN(src_len - 1, b);
+    return (int32_t)(((int64_t)a * scale) / LV_SCALE_NONE);
+}
+
 /* Two-pass hardware composite of a scaled image/layer:
- *   pass 1  SRM:    src (RGB565/ARGB8888) --scale--> scratch (ARGB8888)
+ *   pass 1  SRM:    src block under the redrawn area --scale--> scratch (ARGB8888)
  *   pass 2  BLEND:  scratch (fg) over dest region (bg) --> dest
  * SRM cannot blend over a background, so the scale and the alpha-composite are
- * separate PPA transactions. Only rotation==0 is handled here (eval enforces). */
+ * separate PPA transactions. Only rotation==0 is handled here (eval enforces).
+ * greenwood: pass 1 scaled the WHOLE source for every task, so a 420x180 redraw over a
+ * full-screen x2 radar overlay scaled 512x300 -> 1024x600 (~32 ms); it now scales only the
+ * block that covers the task's clip area. */
 static void lv_draw_img_ppa_scaled_core(lv_draw_task_t * t, const lv_draw_image_dsc_t * draw_dsc,
                                         const lv_image_decoder_dsc_t * decoder_dsc, lv_draw_image_sup_t * sup,
                                         const lv_area_t * img_coords, const lv_area_t * clipped_img_area)
@@ -285,7 +303,20 @@ static void lv_draw_img_ppa_scaled_core(lv_draw_task_t * t, const lv_draw_image_
     int32_t tf_x1 = img_coords->x1 + tf.x1;
     int32_t tf_y1 = img_coords->y1 + tf.y1;
 
-    /* ---- Pass 1: SRM scale src -> scratch (ARGB8888) ---- */
+    /* The part of the scaled image this task redraws, and the source block behind it. */
+    lv_area_t clip = *clipped_img_area;
+    int32_t ox0 = LV_MAX(0, clip.x1 - tf_x1), ox1 = LV_MIN(scaled_w - 1, clip.x2 - tf_x1);
+    int32_t oy0 = LV_MAX(0, clip.y1 - tf_y1), oy1 = LV_MIN(scaled_h - 1, clip.y2 - tf_y1);
+    if(ox1 < ox0 || oy1 < oy0) return;
+    int32_t sx0, sx1, sy0, sy1;
+    int32_t bx = ppa_src_span(ox0, ox1, draw_dsc->scale_x, src_w, &sx0, &sx1);
+    int32_t by = ppa_src_span(oy0, oy1, draw_dsc->scale_y, src_h, &sy0, &sy1);
+    int32_t blk_src_w = sx1 - sx0 + 1, blk_src_h = sy1 - sy0 + 1;
+    int32_t out_w = (int32_t)(((int64_t)blk_src_w * draw_dsc->scale_x) / LV_SCALE_NONE);
+    int32_t out_h = (int32_t)(((int64_t)blk_src_h * draw_dsc->scale_y) / LV_SCALE_NONE);
+    if(out_w <= 0 || out_h <= 0) return;
+
+    /* ---- Pass 1: SRM scale the source block -> scratch (ARGB8888) ---- */
     lv_draw_buf_flush_cache(src, NULL);   /* CPU-rendered source -> writeback for PPA DMA */
 
     ppa_srm_oper_config_t srm = {
@@ -293,17 +324,17 @@ static void lv_draw_img_ppa_scaled_core(lv_draw_task_t * t, const lv_draw_image_
             .buffer         = (void *)src->data,
             .pic_w          = src_stride_px,
             .pic_h          = src_h,
-            .block_w        = src_w,
-            .block_h        = src_h,
-            .block_offset_x = 0,
-            .block_offset_y = 0,
+            .block_w        = blk_src_w,
+            .block_h        = blk_src_h,
+            .block_offset_x = sx0,
+            .block_offset_y = sy0,
             .srm_cm         = lv_color_format_to_ppa_srm(src_cf),
         },
         .out = {
             .buffer         = u->buf,
             .buffer_size    = PPA_SCRATCH_SIZE,
-            .pic_w          = scaled_w,
-            .pic_h          = scaled_h,
+            .pic_w          = out_w,
+            .pic_h          = out_h,
             .block_offset_x = 0,
             .block_offset_y = 0,
             .srm_cm         = PPA_SRM_COLOR_MODE_ARGB8888,
@@ -327,19 +358,14 @@ static void lv_draw_img_ppa_scaled_core(lv_draw_task_t * t, const lv_draw_image_
     }
 
     /* ---- Pass 2: blend scratch (fg, ARGB8888) over dest (bg) ---- */
-    lv_area_t clip = *clipped_img_area;
-    int32_t fg_off_x = clip.x1 - tf_x1;
-    int32_t fg_off_y = clip.y1 - tf_y1;
-    if(fg_off_x < 0) fg_off_x = 0;
-    if(fg_off_y < 0) fg_off_y = 0;
-    int32_t blk_w = lv_area_get_width(&clip);
-    int32_t blk_h = lv_area_get_height(&clip);
-    if(fg_off_x + blk_w > scaled_w) blk_w = scaled_w - fg_off_x;
-    if(fg_off_y + blk_h > scaled_h) blk_h = scaled_h - fg_off_y;
-    if(blk_w <= 0 || blk_h <= 0) return;
+    int32_t fg_off_x = ox0 - bx;   /* into the scaled block */
+    int32_t fg_off_y = oy0 - by;
+    int32_t blk_w = LV_MIN(ox1 - ox0 + 1, out_w - fg_off_x);
+    int32_t blk_h = LV_MIN(oy1 - oy0 + 1, out_h - fg_off_y);
+    if(fg_off_x < 0 || fg_off_y < 0 || blk_w <= 0 || blk_h <= 0) return;
 
-    int32_t dst_off_x = clip.x1 - layer->buf_area.x1;
-    int32_t dst_off_y = clip.y1 - layer->buf_area.y1;
+    int32_t dst_off_x = tf_x1 + ox0 - layer->buf_area.x1;
+    int32_t dst_off_y = tf_y1 + oy0 - layer->buf_area.y1;
 
     lv_area_t clip_rel = clip;              /* greenwood: the handler takes buffer-relative coords */
     lv_area_move(&clip_rel, -layer->buf_area.x1, -layer->buf_area.y1);
@@ -360,8 +386,8 @@ static void lv_draw_img_ppa_scaled_core(lv_draw_task_t * t, const lv_draw_image_
         .bg_alpha_fix_val     = 0xFF,
         .in_fg = {
             .buffer         = u->buf,
-            .pic_w          = scaled_w,
-            .pic_h          = scaled_h,
+            .pic_w          = out_w,
+            .pic_h          = out_h,
             .block_w        = blk_w,
             .block_h        = blk_h,
             .block_offset_x = fg_off_x,

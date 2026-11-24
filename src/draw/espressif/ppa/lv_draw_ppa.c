@@ -99,6 +99,16 @@ static inline bool ppa_scale_exact(int32_t scale_x, int32_t scale_y)
     return (scale_x % 16) == 0 && (scale_y % 16) == 0;
 }
 
+/* greenwood: a scaled image is worth the PPA even for a small area: software scales it per
+ * pixel with filtering (~8 ms for the few-hundred-pixel redraws around the radar's pulsing
+ * home marker), while the PPA scales only the block under the area (lv_draw_ppa_img). */
+static bool ppa_task_is_scaled_image(const lv_draw_task_t * t)
+{
+    if(t->type != LV_DRAW_TASK_TYPE_IMAGE) return false;
+    const lv_draw_image_dsc_t * dsc = t->draw_dsc;
+    return dsc->scale_x != LV_SCALE_NONE || dsc->scale_y != LV_SCALE_NONE;
+}
+
 static int32_t ppa_evaluate(lv_draw_unit_t * u, lv_draw_task_t * t)
 {
     LV_UNUSED(u);
@@ -109,9 +119,12 @@ static int32_t ppa_evaluate(lv_draw_unit_t * u, lv_draw_task_t * t)
     /* greenwood: tiny ops stay on the SW unit. A PPA op is a blocking DMA transaction
      * (setup + completion wait + cache maintenance); for the ~10x10 px areas a particle
      * redraw produces, a CPU copy/fill of a few hundred pixels is cheaper. */
+    /* greenwood: _real_area is what the task covers on screen; for a scaled image t->area is
+     * its unscaled placement, so redraws outside the unscaled 512x300 corner of a x2 radar
+     * overlay were refused here (and fell to software scaling, ~23 ms each). */
     lv_area_t clipped;
-    if(!lv_area_intersect(&clipped, &t->area, &t->clip_area)) return 0;
-    if(lv_area_get_size(&clipped) < PPA_MIN_AREA_PX) return 0;
+    if(!lv_area_intersect(&clipped, &t->_real_area, &t->clip_area)) return 0;
+    if(lv_area_get_size(&clipped) < PPA_MIN_AREA_PX && !ppa_task_is_scaled_image(t)) return 0;
 
     switch(t->type) {
         case LV_DRAW_TASK_TYPE_FILL: {
@@ -278,7 +291,9 @@ static void ppa_execute_drawing(lv_draw_ppa_unit_t * u)
     lv_draw_buf_t * buf        = layer->draw_buf;
     lv_area_t area;
 
-    if(!lv_area_intersect(&area, &t->area, &t->clip_area)) return;
+    /* greenwood: _real_area, the area the task covers on screen (a scaled image's t->area is
+     * its unscaled placement): with t->area, parts of a scaled image were never drawn. */
+    if(!lv_area_intersect(&area, &t->_real_area, &t->clip_area)) return;
     /* greenwood: the cache handler takes BUFFER-relative coords (task areas are absolute). */
     lv_area_t buf_rel = area;
     lv_area_move(&buf_rel, -layer->buf_area.x1, -layer->buf_area.y1);
