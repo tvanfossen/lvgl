@@ -704,13 +704,22 @@ static void refr_sync_areas(void)
         if(disp_refr->inv_area_joined[i]) continue;
 
         /*Iterate over sync areas*/
+        const lv_area_t * inv = &disp_refr->inv_areas[i];
         sync_area = lv_ll_get_head(&disp_refr->sync_areas);
         while(sync_area != NULL) {
             /*Get next sync area*/
             next_area = lv_ll_get_next(&disp_refr->sync_areas, sync_area);
 
+            /* GREENWOOD: most pairs do not touch (snowfall: ~126 x ~126 small areas a frame);
+             * reject them before the call, exactly lv_area_diff's own first test (-1). */
+            if(sync_area->x1 > inv->x2 || sync_area->x2 < inv->x1 ||
+               sync_area->y1 > inv->y2 || sync_area->y2 < inv->y1) {
+                sync_area = next_area;
+                continue;
+            }
+
             /*Remove intersect of redraw area from sync area and get remaining areas*/
-            res_c = lv_area_diff(res, sync_area, &disp_refr->inv_areas[i]);
+            res_c = lv_area_diff(res, sync_area, inv);
 
             /*New sub areas created after removing intersect*/
             if(res_c != -1) {
