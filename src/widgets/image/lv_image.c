@@ -849,6 +849,24 @@ static void draw_image(lv_event_t * e)
             info->res = LV_COVER_RES_NOT_COVER;
             return;
         }
+
+        /* GREENWOOD: an opaque, untransformed picture exactly the object's size covers the
+         * area by itself, even with no background of its own. The base class answers
+         * NOT_COVER for a transparent bg, and nothing here ever said COVER, so an image could
+         * never be the top object: every redraw under a full-screen picture filled the screen
+         * first, then drew all over it (measured: one hidden fill per area, ~126 a frame
+         * under snowfall). Opacity, radius and blending keep their NOT_COVER. */
+        bool exact = img->scale_x == LV_SCALE_NONE && img->scale_y == LV_SCALE_NONE &&
+                     img->offset.x == 0 && img->offset.y == 0 &&
+                     lv_obj_get_width(obj) == img->w && lv_obj_get_height(obj) == img->h;
+        if(exact && lv_obj_get_style_opa(obj, LV_PART_MAIN) >= LV_OPA_MAX &&
+           lv_obj_get_style_radius(obj, LV_PART_MAIN) == 0 &&
+           lv_obj_get_style_blend_mode(obj, LV_PART_MAIN) == LV_BLEND_MODE_NORMAL &&
+           img->blend_mode == LV_BLEND_MODE_NORMAL &&
+           lv_obj_get_style_image_recolor_opa(obj, LV_PART_MAIN) == LV_OPA_TRANSP &&
+           lv_area_is_in(info->area, &obj->coords, 0)) {
+            info->res = LV_COVER_RES_COVER;
+        }
     }
     else if(code == LV_EVENT_DRAW_MAIN) {
 
